@@ -1,4 +1,4 @@
-# Custom Encryption — Reverse Engineering / Crypto Write-up
+# Custom Encryption — Reverse Engineering Write-up
 
 ## Challenge Information
 
