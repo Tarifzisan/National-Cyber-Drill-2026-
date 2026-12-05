@@ -4,7 +4,7 @@
 
 | Field | Details |
 |---|---|
-| Challenge | Certain Words |
+| Challenge | Select certain words from a List |
 | Category | Reverse Engineering |
 | Difficulty | — |
 | Binary | `Certain Words.exe` |
