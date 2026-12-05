@@ -1,4 +1,4 @@
-# Log Analysis — Reverse Engineering / Log Forensics Write-up
+# Log Analysis — Reverse Engineering Write-up
 
 ## Challenge Information
 
