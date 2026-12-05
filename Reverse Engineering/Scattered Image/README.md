@@ -1,346 +1,307 @@
-# Scattered Image — Reverse Engineering 
+# Scattered Image — NCD2026 Write-up
 
-## Challenge Information
+**Category:** Reverse Engineering  
+**Challenge:** Scattered Image  
+**Files:** `Scattered Image.exe`, `scrambled.jpg`  
+**Architecture:** PE32+ x86-64 (MinGW GCC 8.1.0)  
+**Flag:** `NCD2026{b1ccf9cae788d8277693431f1a34f33fb1bd2c70}`
 
-| Field | Details |
-|---|---|
-| Challenge | Scattered Image |
-| Event | NCD2026 |
-| Category | Reverse Engineering / Forensics |
-| Binary | `Scattered Image.exe` |
-| Archive | `Scattered_Image.zip` |
-| Architecture | PE32+ x86-64 |
-| Compiler | MinGW-w64 GCC 8.1.0 |
-| Analysis Method | Static Analysis |
-| Flag Format | `NCD2026{...}` |
+## 1. Overview
 
-## 1. Challenge Overview
+The challenge provides a scrambled 721×277 JPEG image and an executable that is supposed to restore it. However, the executable does not work correctly in the default environment.
 
-The challenge provides a ZIP archive containing a single executable:
+The objective is to reverse-engineer the executable, understand its pixel-scrambling algorithm, recover the original image, and extract the flag.
 
-```text
-Scattered_Image.zip
-└── Scattered Image.exe
-```
+## 2. Initial Triage
 
-The objective is to investigate the executable, understand its custom encryption mechanism, reconstruct the hidden image, and recover the flag.
-
-The challenge name, *Scattered Image*, suggests that an image might have been divided into multiple pieces and hidden inside the executable.
-
-All analysis was performed statically. The executable was never executed.
-
-## 2. Initial Reconnaissance
-
-First, I extracted the archive and inspected the executable.
-
-```bash
-unzip Scattered_Image.zip
-```
-
-Then I checked its file information:
+First, I inspected the executable:
 
 ```bash
 file "Scattered Image.exe"
 ```
 
-The output identified it as a 64-bit Windows PE console executable compiled with MinGW-w64 GCC 8.1.0.
+Output:
 
-Next, I inspected its strings:
+```text
+PE32+ executable (console) x86-64, for MS Windows
+```
+
+Further inspection revealed:
+
+- The binary was built with MinGW GCC 8.1.0.
+- It imports `libstdc++` and `libgcc_s_seh`.
+- It embeds `stb_image` for image loading and `stb_image_write` for JPEG writing.
+- Symbols and DWARF debug information are available.
+- The embedded source path is `D:\Cyber Drill\2026\Question_5\Scattered Image\main.cpp`.
+
+Since the binary was not stripped, its symbols provided useful entry points for static analysis.
+
+I used:
 
 ```bash
-strings "Scattered Image.exe"
+objdump -t "Scattered Image.exe"
+objdump -d -M intel "Scattered Image.exe" > disassembly.txt
 ```
 
-Several interesting strings appeared:
+Important functions identified:
+
+| Function | Address |
+|---|---:|
+| SplitMix lambda (`buildPermutation::operator()`) | `0x420a3a` |
+| `buildPermutation(size_t n, uint64_t seed)` | `0x420ac3` |
+| Scramble routine | `0x420bd6` |
+| Unscramble routine | `0x420e5d` |
+| `main` | `0x421045` |
+
+## 3. Reversing the Permutation Generator
+
+### 3.1 SplitMix64 RNG
+
+At address `0x420a3a`, the executable implements the SplitMix64 pseudorandom number generator.
+
+Its operations are:
+
+```cpp
+z = state += 0x9e3779b97f4a7c15;
+z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9;
+z = (z ^ (z >> 27)) * 0x94d049bb133111eb;
+return z ^ (z >> 31);
+```
+
+This generator produces deterministic pseudorandom values from a given seed.
+
+### 3.2 Fisher–Yates Shuffle
+
+The `buildPermutation` function initializes an array containing consecutive integers and shuffles it using the SplitMix64 generator.
+
+The equivalent pseudocode is:
+
+```cpp
+perm[i] = i;  // i = 0 ... n-1
+
+for (i = n; i > 1; i--) {
+    j = rng() % i;
+    swap(perm[i - 1], perm[j]);
+}
+```
+
+This is the Fisher–Yates shuffle.
+
+Because the generator is deterministic, using the same seed and array size always produces the same permutation.
+
+## 4. Understanding the Scrambling Algorithm
+
+Both the scramble and unscramble functions load the image using `stbi_load`.
+
+They retrieve:
+
+- `w`: Image width
+- `h`: Image height
+- `c`: Number of image channels
+
+The number of elements being shuffled is:
+
+```cpp
+n = w * h;
+```
+
+Therefore, the algorithm shuffles complete pixels rather than individual bytes or image tiles.
+
+### 4.1 Scramble Operation
+
+The scrambling function performs:
+
+```cpp
+out[i * c + k] = in[perm[i] * c + k];
+```
+
+Each output pixel receives the pixel located at `perm[i]` in the input image.
+
+### 4.2 Unscramble Operation
+
+The inverse operation is:
+
+```cpp
+out[perm[i] * c + k] = in[i * c + k];
+```
+
+This places each pixel back into its original position.
+
+The two operations are inverses of each other. Therefore, once the permutation and seed are known, the original image can be recovered.
+
+## 5. Finding the Seed
+
+The `main` function reveals how the executable invokes the unscrambling routine.
+
+It:
+
+1. Prompts the user to enter the input image path.
+2. Reads the path and removes trailing newline characters.
+3. Constructs the input path from the supplied value.
+4. Uses a hardcoded output path:
 
 ```text
-Enter string for encryption:
-Segment 1:
-Segment 2:
-Segment 3:
-Segment 4:
+D:/Cyber Drill/2026/Question_5/solved.jpg
 ```
 
-I also noticed:
+The relevant assembly instructions before the function call are:
 
-- The standard Base64 alphabet.
-- Four unusually long Base64 strings.
-- Each Base64 string was approximately 884 characters long.
+```asm
+mov r9d, 0x5f          ; JPEG quality = 95
+mov r8d, 0x1337cafe    ; Seed
+call 420e5d
+```
 
-These observations suggested that the executable contained four encoded data segments.
+This reveals the seed:
 
-The next step was to understand how the program processes these segments.
+```text
+0x1337cafe
+```
 
-## 3. Reverse Engineering the Executable
+### Why Does the Executable Fail?
 
-I used `objdump` to inspect the executable's disassembly:
+The executable attempts to write the recovered image to a hardcoded Windows directory.
+
+If that directory does not exist, the image-writing operation fails and displays:
+
+```text
+Failed to write scrambled JPEG
+```
+
+Thus, the problem is not necessarily with the unscrambling algorithm. It is caused by the hardcoded output path.
+
+Creating the expected directory or patching the output path would allow the executable to write the recovered image.
+
+## 6. Solution — Python Implementation
+
+Instead of fixing the executable's output path, I reimplemented the algorithm in Python.
+
+The script:
+
+1. Loads the scrambled image.
+2. Recreates the SplitMix64 generator.
+3. Generates the Fisher–Yates permutation using the recovered seed.
+4. Applies the inverse permutation to the pixels.
+5. Saves the recovered image.
+
+### Python Solver
+
+Install the required dependencies:
 
 ```bash
-objdump -d -M intel "Scattered Image.exe"
+pip install pillow numpy
 ```
 
-By examining the C++ symbols and function implementations, I identified five relevant classes:
-
-```text
-Base64
-Segment1
-Segment2
-Segment3
-Segment4
-```
-
-The `main()` function reads a string from the user and passes it to the encryption function of each segment.
-
-Each segment applies a different bit rotation to every input byte before encoding the transformed data using Base64.
-
-### 3.1. Understanding the Encryption Functions
-
-The four `encryptString()` implementations use different rotation amounts.
-
-The operations recovered from the disassembly are:
-
-| Segment | Encryption Operation | Effective Rotation | Inverse |
-|---|---|---|---|
-| 1 | `(x << 1) \| (x >> 7)` | Left 1 | Right 1 |
-| 2 | `(x >> 2) \| (x << 6)` | Left 6 | Right 6 |
-| 3 | `(x << 3) \| (x >> 5)` | Left 3 | Right 3 |
-| 4 | `(x << 4) \| (x >> 4)` | Left 4 | Right 4 |
-
-All operations are performed on 8-bit values.
-
-For example, the first segment uses:
-
-```c
-result = (x << 1) | (x >> 7);
-```
-
-This is equivalent to an 8-bit circular left rotation by one bit.
-
-To reverse it, we simply rotate the byte right by one bit.
-
-### 3.2. Finding the Embedded Segments
-
-The four segment constructors load hardcoded Base64 strings from the executable's `.rdata` section.
-
-Their addresses are:
-
-| Segment | Address |
-|---|---|
-| Segment 1 | `0x405060` |
-| Segment 2 | `0x4053d8` |
-| Segment 3 | `0x405750` |
-| Segment 4 | `0x405ac8` |
-
-The addresses appear in ascending order, matching the segment order from 1 to 4.
-
-These embedded strings are the scattered pieces needed to reconstruct the original file.
-
-## 4. Reconstructing the Hidden Image
-
-The reconstruction process involves five steps:
-
-1. Extract the four Base64 strings from the executable.
-2. Decode each Base64 string into raw bytes.
-3. Apply the inverse bit rotation corresponding to each segment.
-4. Concatenate the recovered segments in the correct order.
-5. Decode the resulting Base64 data again to recover the PNG image.
-
-### 4.1. Extracting the Embedded Base64 Strings
-
-I used Python's regular expression module to locate the long Base64 strings directly inside the executable.
+Create `solve.py`:
 
 ```python
-import re
+from PIL import Image
+import numpy as np
 
-data = open("Scattered Image.exe", "rb").read()
+M = (1 << 64) - 1
 
-blobs = re.findall(
-    rb'[A-Za-z0-9+/]{200,}={0,2}',
-    data
-)
+def build(n, seed):
+    st = [seed]
 
-print("Extracted blobs:", len(blobs))
+    def rng():
+        st[0] = (
+            st[0] + 0x9e3779b97f4a7c15
+        ) & M
 
-for i, blob in enumerate(blobs, 1):
-    print(f"Segment {i}: {len(blob)} characters")
+        z = st[0]
+        z = (
+            (z ^ (z >> 30)) *
+            0xbf58476d1ce4e5b9
+        ) & M
+
+        z = (
+            (z ^ (z >> 27)) *
+            0x94d049bb133111eb
+        ) & M
+
+        return z ^ (z >> 31)
+
+    p = list(range(n))
+    i = n
+
+    while i > 1:
+        j = rng() % i
+        p[i - 1], p[j] = p[j], p[i - 1]
+        i -= 1
+
+    return p
+
+
+# Load the scrambled image
+im = Image.open("scrambled.jpg").convert("RGB")
+
+w, h = im.size
+
+# Convert pixels into a one-dimensional array
+a = np.array(im).reshape(-1, 3)
+
+# Recreate the permutation
+p = np.array(build(w * h, 0x1337cafe))
+
+# Apply the inverse permutation
+out = np.empty_like(a)
+out[p] = a
+
+# Restore the original dimensions and save
+Image.fromarray(
+    out.reshape(h, w, 3)
+).save("solved.jpg", quality=95)
+
+print("[+] Image successfully recovered!")
+print(f"[+] Output: solved.jpg ({w}x{h})")
 ```
 
-The executable contains four relevant Base64 strings, each approximately 884 characters long.
+Run:
 
-### 4.2. Decoding and Reversing the Rotations
+```bash
+python3 solve.py
+```
 
-After extracting the strings, I decoded each segment using Base64.
-
-The resulting bytes were still rotated, so I applied the inverse rotation.
-
-The inverse rotations are:
+The recovered image will be saved as:
 
 ```text
-Segment 1 → Rotate Right 1
-Segment 2 → Rotate Right 6
-Segment 3 → Rotate Right 3
-Segment 4 → Rotate Right 4
+solved.jpg
 ```
 
-An 8-bit rotate-right operation can be implemented as:
+## 7. Recovered Image and Flag
 
-```python
-def ror8(b, n):
-    return ((b >> n) | (b << (8 - n))) & 0xFF
-```
+The recovered image reveals the **BGD e-GOV CIRT** logo.
 
-### 4.3. Complete Reconstruction Script
-
-The following script automates the entire process:
-
-```python
-import re
-import base64
-
-# Read the executable
-data = open("Scattered Image.exe", "rb").read()
-
-# Extract embedded Base64 strings
-blobs = re.findall(
-    rb'[A-Za-z0-9+/]{200,}={0,2}',
-    data
-)
-
-# Rotation helper
-def ror8(b, n):
-    return ((b >> n) | (b << (8 - n))) & 0xFF
-
-
-# Rotation amounts for each segment
-rotations = [1, 6, 3, 4]
-
-parts = []
-
-# Decode and reverse each segment
-for i, (blob, rotation) in enumerate(
-    zip(blobs, rotations), 1
-):
-    raw = base64.b64decode(
-        blob + b'=' * (-len(blob) % 4)
-    )
-
-    decoded = bytes(
-        ror8(byte, rotation)
-        for byte in raw
-    )
-
-    parts.append(decoded)
-
-    print(
-        f"Segment {i}: "
-        f"{len(decoded)} bytes recovered"
-    )
-
-
-# Combine the four segments
-combined = b''.join(parts)
-
-print("Combined length:", len(combined))
-print("Combined preview:", combined[:30])
-
-
-# Decode the second Base64 layer
-png = base64.b64decode(
-    combined + b'=' * (-len(combined) % 4)
-)
-
-# Save the recovered image
-with open("flag.png", "wb") as f:
-    f.write(png)
-
-print("Image successfully reconstructed!")
-print("PNG size:", len(png), "bytes")
-```
-
-### 4.4. Identifying the Second Base64 Layer
-
-After reversing the rotations and concatenating all four segments, the resulting data contained 2,644 characters.
-
-The beginning looked like this:
+At the bottom of the image, a hexadecimal string is displayed:
 
 ```text
-iVBORw0KGgo
+b1ccf9cae788d8277693431f1a34f33fb1bd2c70
 ```
 
-This was an important clue.
-
-`iVBORw0KGgo` is a recognizable Base64 representation of the PNG file signature:
+Combining this value with the challenge's flag format gives:
 
 ```text
-89 50 4E 47 0D 0A 1A 0A
+NCD2026{b1ccf9cae788d8277693431f1a34f33fb1bd2c70}
 ```
-
-This indicated that the reconstructed data was itself Base64-encoded PNG content.
-
-Therefore, I performed one additional Base64 decoding operation.
-
-The result was a valid PNG file:
-
-```text
-File: flag.png
-Size: 1983 bytes
-Dimensions: 418 x 28
-Color Mode: RGBA
-```
-
-## 5. Extracting the Flag from the Image
-
-After reconstructing the PNG, I inspected the image.
-
-The image was a narrow strip containing bold, monospaced text.
-
-I also checked for additional hidden information:
-
-- The alpha channel was fully opaque (`255`).
-- No additional bytes were found after the PNG `IEND` chunk.
-- No further hidden payload was identified.
-
-The recovered image displayed the following text:
-
-```text
-asdsadqefwgspdsdigoiuguweguiwefvbewuvfewivfewiv
-```
-
-Although the text looks like random keyboard input, it is the intended flag content.
-
-## 6. Final Flag
-
-Combining the recovered text with the required flag format gives:
-
-```text
-NCD2026{asdsadqefwgspdsdigoiuguweguiwefvbewuvfewivfewiv}
-```
-
-## 7. Key Takeaways
-
-This challenge involved several useful reverse engineering and digital forensics concepts:
-
-- **Static Analysis:** Using `strings` and `objdump` to investigate a Windows executable without executing it.
-- **Binary Analysis:** Identifying embedded Base64 strings inside the `.rdata` section.
-- **Bitwise Operations:** Understanding and reversing 8-bit circular bit rotations.
-- **Data Reconstruction:** Extracting and combining multiple encoded segments in the correct order.
-- **Base64 Decoding:** Recognizing and reversing multiple layers of Base64 encoding.
-- **File Signature Analysis:** Using the PNG signature to identify the reconstructed file format.
-
-### Interesting Observations
-
-The most important clue was the `iVBORw0KGgo` prefix appearing after the first decoding and rotation reversal.
-
-Without recognizing this familiar PNG signature, it would have been easy to mistake the recovered data for meaningless text.
-
-The encryption itself was relatively simple. The real challenge was understanding the segment order, reversing the rotations correctly, and recognizing that another Base64 layer remained.
-
-## Conclusion
-
-By analyzing the executable's C++ functions, extracting the four embedded Base64 strings, and reversing the individual byte rotations, I successfully reconstructed the hidden PNG image.
-
-The image revealed the final flag.
 
 **Final Flag:**
 
-`NCD2026{asdsadqefwgspdsdigoiuguweguiwefvbewuvfewivfewiv}`
+```text
+NCD2026{b1ccf9cae788d8277693431f1a34f33fb1bd2c70}
+```
+
+## 8. Key Takeaways
+
+- A deterministic pseudorandom generator can reproduce the same permutation when initialized with the same seed.
+- Fisher–Yates shuffling is reversible when the generated permutation is known.
+- Pixel-level scrambling can be reversed without reconstructing the original image format from scratch.
+- Unstripped symbols and DWARF debug information can significantly simplify reverse engineering.
+- Hardcoded file paths can make an otherwise functional executable fail in a different environment.
+
+## 9. Conclusion
+
+This challenge demonstrates how a seemingly corrupted image can be restored by understanding the transformation applied to its pixels.
+
+By analyzing the executable, identifying the SplitMix64 RNG, reversing the Fisher–Yates permutation, and recovering the hardcoded seed, I successfully reconstructed the original image and extracted the flag.
+
+**Challenge solved!**
